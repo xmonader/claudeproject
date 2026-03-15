@@ -1,0 +1,852 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# claudeproject — Build entire applications autonomously with Claude Code
+VERSION="0.2.0"
+SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+TEMPLATES_DIR="$SCRIPT_DIR/templates"
+SKIP_PERMISSIONS=true
+
+# ─── Colors ──────────────────────────────────────────────────
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[0;33m'
+BLUE='\033[0;34m'
+BOLD='\033[1m'
+NC='\033[0m'
+
+# ─── Helpers ─────────────────────────────────────────────────
+
+die() { echo -e "${RED}error:${NC} $*" >&2; exit 1; }
+info() { echo -e "${BLUE}▶${NC} $*"; }
+success() { echo -e "${GREEN}✓${NC} $*"; }
+warn() { echo -e "${YELLOW}⚠${NC} $*"; }
+
+usage() {
+    cat <<EOF
+${BOLD}claudeproject${NC} v${VERSION} — Build apps autonomously with Claude Code
+
+${BOLD}USAGE:${NC}
+    claudeproject <command> [options]
+
+${BOLD}COMMANDS:${NC}
+    init <name>           Scaffold a new project
+    plan                  Interactive planning — describe what to build
+    yolo "<description>"  Describe it and walk away — plan + build in one shot
+    build [options]       Autonomous execution of all tickets
+    status                Show build progress
+    add "<description>"   Add a feature (plan + build)
+    fix "<description>"   Fix a bug
+    refactor "<desc>"     Refactor code
+    log                   Tail the build log
+
+${BOLD}GLOBAL OPTIONS:${NC}
+    --safe                Prompt for permissions (default: skip all prompts)
+
+${BOLD}BUILD OPTIONS:${NC}
+    --phase <N>           Only run Phase N tickets
+    --start <ticket>      Start from specific ticket
+    --retry               Retry last failed ticket
+    --reset               Start over from beginning
+    --dry-run             Show what would run
+    --max-retries <N>     Max attempts per ticket (default: 2)
+
+${BOLD}YOLO MODE:${NC}
+    One command. Describe what you want. Walk away. Come back to a built project.
+    Automatically skips all permission prompts — full auto.
+
+    claudeproject yolo "a REST API for managing bookmarks with tags,
+      full-text search, user auth, PostgreSQL backend, deployed with Docker"
+
+    This will: plan the project → generate tickets → build every ticket
+    autonomously. No interaction. No permission prompts. YOLO.
+
+${BOLD}EXAMPLES:${NC}
+    # The full ceremony
+    claudeproject init myapp && cd myapp
+    claudeproject plan
+    claudeproject build
+
+    # YOLO — one shot, walk away
+    claudeproject init myapp && cd myapp
+    claudeproject yolo "CLI tool for managing DNS records across providers"
+
+    # Want permission prompts? Use safe mode:
+    claudeproject --safe build
+
+    # Resume after interruption
+    claudeproject build
+
+    # Check progress
+    claudeproject status
+
+    # Add features later
+    claudeproject add "add WebSocket support for real-time updates"
+    claudeproject fix "login returns 500 when email has plus sign"
+EOF
+    exit 0
+}
+
+require_project() {
+    if [[ ! -f "claudeproject.yaml" ]]; then
+        die "Not a claudeproject. Run 'claudeproject init <name>' first, or cd into your project."
+    fi
+    # Check config for skip_permissions
+    local config_skip
+    config_skip=$(read_config "skip_permissions" "false")
+    if [[ "$config_skip" == "true" ]]; then
+        SKIP_PERMISSIONS=true
+    fi
+}
+
+# Build the claude command with the right flags
+run_claude() {
+    local mode="$1"  # "print" or "interactive"
+    shift
+    local prompt="$*"
+
+    local allowed_tools
+    allowed_tools=$(read_config "allowed_tools" "Edit,Write,Read,Bash,Glob,Grep")
+
+    local cmd="claude"
+    if [[ "$mode" == "print" ]]; then
+        cmd="$cmd -p"
+    fi
+
+    if $SKIP_PERMISSIONS; then
+        # Full auto — no permission prompts at all
+        $cmd "$prompt" --dangerouslySkipPermissions
+    else
+        $cmd "$prompt" --allowedTools "$allowed_tools"
+    fi
+}
+
+read_config() {
+    local key="$1"
+    local default="${2:-}"
+    # Simple yaml reader — handles flat key.subkey: value
+    if [[ -f "claudeproject.yaml" ]]; then
+        local val
+        val=$(grep -E "^\s*${key}:" claudeproject.yaml 2>/dev/null | head -1 | sed 's/.*: *//' | sed 's/"//g' | sed "s/'//g" || echo "")
+        if [[ -n "$val" ]]; then
+            echo "$val"
+            return
+        fi
+    fi
+    echo "$default"
+}
+
+# ─── INIT ────────────────────────────────────────────────────
+
+cmd_init() {
+    local name="${1:-}"
+    [[ -z "$name" ]] && die "Usage: claudeproject init <project-name>"
+
+    if [[ -d "$name" ]]; then
+        die "Directory '$name' already exists"
+    fi
+
+    info "Creating project: $name"
+    mkdir -p "$name"/{docs,specs,tickets,scripts}
+
+    # Config file
+    cat > "$name/claudeproject.yaml" <<EOF
+project:
+  name: $name
+  language: go
+  description: ""
+
+build:
+  max_retries: 2
+  verify_build: true
+  verify_tests: true
+  build_cmd: "make build"
+  test_cmd: "make test"
+  lint_cmd: "make lint"
+
+claude:
+  allowed_tools: "Edit,Write,Read,Bash,Glob,Grep"
+  skip_permissions: true    # false = prompt for permissions (safe mode)
+EOF
+
+    # CLAUDE.md template
+    cat > "$name/CLAUDE.md" <<'EOF'
+# Project Instructions
+
+## Architecture Decisions
+<!-- Settled decisions go here — prevents Claude from re-debating -->
+
+## Tech Stack
+<!-- Languages, frameworks, databases, etc. -->
+
+## Build & Test
+```
+make build    # Build
+make test     # Test
+make lint     # Lint
+```
+
+## Workflow
+- Micro-commits: implement → build → test → review → commit
+- Conventional commits: type(scope): subject
+- No AI attribution in commits
+- Always run build + test before committing
+EOF
+
+    # Git init
+    cd "$name"
+    git init -q
+    git add -A
+    git commit -q -m "feat: scaffold project with claudeproject"
+
+    success "Project created: $name/"
+    echo ""
+    echo "  cd $name"
+    echo "  claudeproject plan     # describe what to build"
+    echo "  claudeproject build    # build it autonomously"
+}
+
+# ─── PLAN ────────────────────────────────────────────────────
+
+cmd_plan() {
+    require_project
+    local name
+    name=$(read_config "name" "project")
+    local language
+    language=$(read_config "language" "go")
+
+    info "Planning project: $name"
+    info "Claude will ask you what to build, then generate design + tickets."
+
+    local prompt
+    prompt="You are planning a software project. The project config is in claudeproject.yaml. Read it first.
+
+Your job:
+1. Ask the user ONE question: 'What do you want to build? Describe the project in as much detail as you can.'
+2. Wait for their response.
+3. Then generate:
+   a. docs/design.md — Full design document (architecture, components, tech decisions, API design)
+   b. specs/ — Technical specs for complex components (one file each)
+   c. tickets/ — Individual ticket files for every unit of work, named P0-001-name.md, P1-001-name.md, etc.
+      Each ticket has: Phase, Component, Priority, Dependencies, Effort estimate, Description, Acceptance Criteria (checkboxes), Technical Notes.
+   d. tickets/INDEX.md — Master index of all tickets with columns: Ticket, Title, Component, Priority, Effort, Status (TODO)
+   e. Update CLAUDE.md with the settled architecture decisions and tech stack from the design.
+4. Commit everything.
+
+Phase 0 = MVP foundation. Phase 1 = usable product. Phase 2 = production ready. Phase 3 = scale.
+Ticket effort: S (1-2 days), M (3-5 days), L (1-2 weeks), XL (2-4 weeks).
+Language/stack preference: $language (from config).
+
+Keep tickets small and focused. One ticket = one logical unit of work. Include tests in every ticket.
+Order tickets by dependency — things that must exist first come first."
+
+    run_claude interactive "$prompt"
+}
+
+# ─── BUILD ───────────────────────────────────────────────────
+
+cmd_build() {
+    require_project
+
+    local state_file="scripts/.build-state"
+    local log_file="scripts/build.log"
+    local max_retries
+    max_retries=$(read_config "max_retries" "2")
+    local build_cmd
+    build_cmd=$(read_config "build_cmd" "make build")
+    local test_cmd
+    test_cmd=$(read_config "test_cmd" "make test")
+    local allowed_tools
+    allowed_tools=$(read_config "allowed_tools" "Edit,Write,Read,Bash,Glob,Grep")
+    local start_from=""
+    local dry_run=false
+    local reset=false
+    local retry=false
+    local phase_filter=""
+
+    # Parse build-specific args
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            --start) start_from="$2"; shift 2 ;;
+            --dry-run) dry_run=true; shift ;;
+            --reset) reset=true; shift ;;
+            --retry) retry=true; shift ;;
+            --phase) phase_filter="$2"; shift 2 ;;
+            --max-retries) max_retries="$2"; shift 2 ;;
+            *) die "Unknown build option: $1" ;;
+        esac
+    done
+
+    # Load state
+    local state_last_completed="" state_last_failed="" state_retry_count=0 state_completed_list=""
+    if $reset; then
+        rm -f "$state_file"
+        info "State reset."
+    fi
+    if [[ -f "$state_file" ]]; then
+        source "$state_file"
+    fi
+
+    # Handle retry
+    if $retry && [[ -n "$state_last_failed" ]]; then
+        start_from="$state_last_failed"
+        info "Retrying: $state_last_failed"
+    fi
+
+    # Determine resume point
+    if [[ -z "$start_from" && -n "$state_last_failed" ]]; then
+        start_from="$state_last_failed"
+        info "Auto-resuming at failed ticket: $state_last_failed"
+    elif [[ -z "$start_from" && -n "$state_last_completed" ]]; then
+        info "Auto-resuming after: $state_last_completed"
+    fi
+
+    # Read tickets from INDEX.md — extract ticket IDs in order
+    if [[ ! -f "tickets/INDEX.md" ]]; then
+        die "No tickets found. Run 'claudeproject plan' first."
+    fi
+
+    local tickets=()
+    while IFS= read -r line; do
+        # Extract ticket ID from index table rows like "| P0-001 | Title | ..."
+        local ticket_id
+        ticket_id=$(echo "$line" | grep -oE 'P[0-9]+-[0-9]+' | head -1 || true)
+        if [[ -n "$ticket_id" ]]; then
+            # Find the matching file
+            local ticket_file
+            ticket_file=$(ls tickets/${ticket_id}-*.md 2>/dev/null | head -1 || true)
+            if [[ -n "$ticket_file" ]]; then
+                local basename
+                basename=$(basename "$ticket_file" .md)
+                tickets+=("$basename")
+            fi
+        fi
+    done < "tickets/INDEX.md"
+
+    if [[ ${#tickets[@]} -eq 0 ]]; then
+        die "No tickets found in INDEX.md"
+    fi
+
+    local total=${#tickets[@]}
+    local completed_count
+    completed_count=$(echo "$state_completed_list" | wc -w | tr -d ' ')
+
+    echo ""
+    echo -e "${BOLD}╔══════════════════════════════════════════════════════════╗${NC}"
+    echo -e "${BOLD}║  claudeproject build                                    ║${NC}"
+    echo -e "${BOLD}╠══════════════════════════════════════════════════════════╣${NC}"
+    echo -e "║  Tickets: $total total, $completed_count completed"
+    if [[ -n "$start_from" ]]; then
+        echo -e "║  Starting from: $start_from"
+    fi
+    if [[ -n "$phase_filter" ]]; then
+        echo -e "║  Phase filter: $phase_filter"
+    fi
+    echo -e "║  Max retries: $max_retries"
+    echo -e "${BOLD}╚══════════════════════════════════════════════════════════╝${NC}"
+    echo ""
+
+    local skip=false
+    [[ -n "$start_from" ]] && skip=true
+    local session_completed=0 session_failed=0
+
+    for ticket in "${tickets[@]}"; do
+        # Phase filter
+        if [[ -n "$phase_filter" ]]; then
+            local t_phase="${ticket:1:1}"
+            [[ "$t_phase" != "$phase_filter" ]] && continue
+        fi
+
+        # Skip to start point
+        if $skip; then
+            if [[ "$ticket" == *"$start_from"* ]]; then
+                skip=false
+            else
+                continue
+            fi
+        fi
+
+        # Skip completed
+        if [[ " $state_completed_list " == *" $ticket "* ]]; then
+            continue
+        fi
+
+        if $dry_run; then
+            echo "  Would execute: $ticket"
+            continue
+        fi
+
+        # Execute with retries
+        local ticket_success=false
+        for attempt in $(seq 1 "$max_retries"); do
+            echo ""
+            echo -e "${BOLD}━━━ $ticket (attempt $attempt/$max_retries) ━━━${NC}"
+
+            local prompt
+            prompt="Implement ticket ${ticket}.
+
+Read the ticket at tickets/${ticket}.md for full requirements and acceptance criteria.
+Read CLAUDE.md for project context and architecture decisions.
+
+Rules:
+- Write all code, tests, and documentation specified in the ticket.
+- Run '$build_cmd' after writing code. Fix any build errors before proceeding.
+- Run '$test_cmd' after building. Fix any test failures before proceeding.
+- Do a deep self-review of all changes before committing.
+- Commit with conventional commit format: type(scope): subject
+- Do NOT ask questions — make reasonable decisions and proceed.
+- If a dependency is not yet implemented, create a minimal interface/stub so your code compiles, but mark it with a TODO comment.
+- Keep changes focused on THIS ticket only.
+- After committing, run '$build_cmd && $test_cmd' one final time to verify everything is clean."
+
+            if [[ "$attempt" -gt 1 ]]; then
+                prompt="$prompt
+
+IMPORTANT: This is retry attempt $attempt. The previous attempt failed.
+Check git log and git diff for any partial work. Check '$build_cmd' and '$test_cmd' output.
+Fix whatever is broken and complete the ticket."
+            fi
+
+            local start_time
+            start_time=$(date +%s)
+
+            if run_claude print "$prompt" 2>&1 | tee -a "$log_file"; then
+                local duration=$(( $(date +%s) - start_time ))
+
+                # Verify build
+                local build_ok=true
+                if [[ -f Makefile ]] && grep -q "^build:" Makefile 2>/dev/null; then
+                    if ! $build_cmd >> "$log_file" 2>&1; then
+                        build_ok=false
+                    fi
+                fi
+
+                if $build_ok; then
+                    success "$ticket completed (${duration}s)"
+                    state_last_completed="$ticket"
+                    state_last_failed=""
+                    state_retry_count=0
+                    state_completed_list="$state_completed_list $ticket"
+                    cat > "$state_file" <<EOF
+state_last_completed="$state_last_completed"
+state_last_failed="$state_last_failed"
+state_retry_count=$state_retry_count
+state_completed_list="$state_completed_list"
+EOF
+                    session_completed=$((session_completed + 1))
+                    ticket_success=true
+                    break
+                else
+                    warn "Build verification failed for $ticket"
+                fi
+            else
+                warn "Claude exited with error for $ticket"
+            fi
+
+            # Mark failed
+            state_last_failed="$ticket"
+            state_retry_count=$((state_retry_count + 1))
+            cat > "$state_file" <<EOF
+state_last_completed="$state_last_completed"
+state_last_failed="$state_last_failed"
+state_retry_count=$state_retry_count
+state_completed_list="$state_completed_list"
+EOF
+
+            if [[ "$attempt" -lt "$max_retries" ]]; then
+                warn "Retrying in 5s..."
+                sleep 5
+            fi
+        done
+
+        if ! $ticket_success; then
+            session_failed=$((session_failed + 1))
+            echo ""
+            echo -e "${RED}${BOLD}Stopped: $ticket failed after $max_retries attempts${NC}"
+            echo "  Resume:  claudeproject build"
+            echo "  Retry:   claudeproject build --retry"
+            break
+        fi
+    done
+
+    completed_count=$(echo "$state_completed_list" | wc -w | tr -d ' ')
+    echo ""
+    echo -e "${BOLD}Session: $session_completed completed, $session_failed failed | Overall: $completed_count / $total${NC}"
+}
+
+# ─── STATUS ──────────────────────────────────────────────────
+
+cmd_status() {
+    require_project
+
+    local state_file="scripts/.build-state"
+    local state_last_completed="" state_last_failed="" state_retry_count=0 state_completed_list=""
+    if [[ -f "$state_file" ]]; then
+        source "$state_file"
+    fi
+
+    # Count tickets
+    local total
+    total=$(ls tickets/P*.md 2>/dev/null | wc -l)
+    local completed_count
+    completed_count=$(echo "$state_completed_list" | wc -w | tr -d ' ')
+    local remaining=$((total - completed_count))
+
+    # Count per phase
+    local p0_total p1_total p2_total p3_total
+    p0_total=$(ls tickets/P0-*.md 2>/dev/null | wc -l)
+    p1_total=$(ls tickets/P1-*.md 2>/dev/null | wc -l)
+    p2_total=$(ls tickets/P2-*.md 2>/dev/null | wc -l)
+    p3_total=$(ls tickets/P3-*.md 2>/dev/null | wc -l)
+
+    local p0_done=0 p1_done=0 p2_done=0 p3_done=0
+    for t in $state_completed_list; do
+        case "$t" in
+            P0-*) p0_done=$((p0_done + 1)) ;;
+            P1-*) p1_done=$((p1_done + 1)) ;;
+            P2-*) p2_done=$((p2_done + 1)) ;;
+            P3-*) p3_done=$((p3_done + 1)) ;;
+        esac
+    done
+
+    echo ""
+    echo -e "${BOLD}claudeproject status${NC}"
+    echo ""
+    echo "  Total:   $completed_count / $total tickets ($remaining remaining)"
+    echo ""
+    echo "  Phase 0: $p0_done / $p0_total  (Foundation)"
+    echo "  Phase 1: $p1_done / $p1_total  (Usable Product)"
+    echo "  Phase 2: $p2_done / $p2_total  (Production Ready)"
+    echo "  Phase 3: $p3_done / $p3_total  (Scale)"
+    echo ""
+
+    if [[ -n "$state_last_failed" ]]; then
+        echo -e "  ${RED}Last failed:${NC} $state_last_failed (retry $state_retry_count)"
+    fi
+    if [[ -n "$state_last_completed" ]]; then
+        echo -e "  ${GREEN}Last completed:${NC} $state_last_completed"
+    fi
+
+    # Progress bar
+    if [[ $total -gt 0 ]]; then
+        local pct=$((completed_count * 100 / total))
+        local bar_width=40
+        local filled=$((pct * bar_width / 100))
+        local empty=$((bar_width - filled))
+        printf "\n  [${GREEN}"
+        printf '█%.0s' $(seq 1 $filled 2>/dev/null) || true
+        printf "${NC}"
+        printf '░%.0s' $(seq 1 $empty 2>/dev/null) || true
+        printf "] %d%%\n\n" "$pct"
+    fi
+}
+
+# ─── ADD / FIX / REFACTOR ───────────────────────────────────
+
+cmd_add() {
+    require_project
+    local desc="$*"
+    [[ -z "$desc" ]] && die "Usage: claudeproject add \"description of feature\""
+
+    info "Adding feature: $desc"
+
+    local prompt
+    prompt="The user wants to add a new feature to this project.
+
+Feature: $desc
+
+Read CLAUDE.md for project context. Read tickets/INDEX.md for existing tickets.
+
+Your job:
+1. Read the existing codebase to understand the current state.
+2. Generate new ticket files in tickets/ for this feature. Use the next available ticket numbers in the appropriate phase.
+3. Update tickets/INDEX.md with the new tickets.
+4. Commit the new tickets.
+5. Then IMPLEMENT each new ticket — write code, build, test, commit for each one.
+
+Follow conventional commits. Run build + test after each change."
+
+    run_claude interactive "$prompt"
+}
+
+cmd_fix() {
+    require_project
+    local desc="$*"
+    [[ -z "$desc" ]] && die "Usage: claudeproject fix \"description of bug\""
+
+    info "Fixing: $desc"
+
+    run_claude interactive "Fix this bug: $desc
+
+Read CLAUDE.md for project context. Investigate the codebase, find the root cause, fix it, add a test that would have caught it, build, test, commit.
+Conventional commit format: fix(scope): subject"
+}
+
+cmd_refactor() {
+    require_project
+    local desc="$*"
+    [[ -z "$desc" ]] && die "Usage: claudeproject refactor \"description\""
+
+    info "Refactoring: $desc"
+
+    run_claude interactive "Refactor: $desc
+
+Read CLAUDE.md for project context. Make the refactoring change, ensure all existing tests still pass, add tests if behavior changes, build, test, commit.
+Conventional commit format: refactor(scope): subject"
+}
+
+# ─── YOLO ────────────────────────────────────────────────────
+
+cmd_yolo() {
+    require_project
+    local desc="$*"
+    [[ -z "$desc" ]] && die "Usage: claudeproject yolo \"describe your entire project\""
+
+    # YOLO means YOLO — no permission prompts
+    SKIP_PERMISSIONS=true
+
+    local name
+    name=$(read_config "name" "project")
+    local language
+    language=$(read_config "language" "go")
+    local build_cmd
+    build_cmd=$(read_config "build_cmd" "make build")
+    local test_cmd
+    test_cmd=$(read_config "test_cmd" "make test")
+    local allowed_tools
+    allowed_tools=$(read_config "allowed_tools" "Edit,Write,Read,Bash,Glob,Grep")
+    local max_retries
+    max_retries=$(read_config "max_retries" "2")
+    local log_file="scripts/build.log"
+    local state_file="scripts/.build-state"
+
+    echo ""
+    echo -e "${BOLD}${YELLOW}╔══════════════════════════════════════════════════════════╗${NC}"
+    echo -e "${BOLD}${YELLOW}║                    Y O L O   M O D E                     ║${NC}"
+    echo -e "${BOLD}${YELLOW}╠══════════════════════════════════════════════════════════╣${NC}"
+    echo -e "${YELLOW}║  Project: $name${NC}"
+    echo -e "${YELLOW}║  Language: $language${NC}"
+    echo -e "${YELLOW}║  Description: ${desc:0:50}...${NC}"
+    echo -e "${YELLOW}║${NC}"
+    echo -e "${YELLOW}║  Permissions: SKIPPED (it's yolo mode)${NC}"
+    echo -e "${YELLOW}║${NC}"
+    echo -e "${YELLOW}║  Phase 1: Planning (Claude generates design + tickets)${NC}"
+    echo -e "${YELLOW}║  Phase 2: Building (Claude implements every ticket)${NC}"
+    echo -e "${YELLOW}║${NC}"
+    echo -e "${YELLOW}║  Go grab a coffee. Or lunch. Or take a nap.${NC}"
+    echo -e "${BOLD}${YELLOW}╚══════════════════════════════════════════════════════════╝${NC}"
+    echo ""
+
+    mkdir -p scripts
+
+    # ── Step 1: Plan ──────────────────────────────────────────
+    info "YOLO Step 1/2: Planning..."
+
+    local plan_prompt
+    plan_prompt="You are planning and will fully implement a software project.
+
+Project name: $name
+Language/stack: $language
+Description: $desc
+
+Read claudeproject.yaml for configuration.
+
+STEP 1 — PLAN (do this now):
+1. Write docs/design.md — Full design document (architecture, components, tech decisions, data models, API design).
+2. Write specs/ — Technical specs for any complex components (one file each). Only create specs for things that need detailed design.
+3. Write tickets/ — Individual ticket files for EVERY unit of work. Name them P0-001-name.md, P0-002-name.md, P1-001-name.md, etc.
+   Each ticket MUST have this exact format:
+   # TICKET-ID: Title
+   **Phase:** 0/1/2/3
+   **Component:** name
+   **Priority:** critical/high/medium/low
+   **Depends on:** ticket IDs or none
+   **Estimated effort:** S/M/L/XL
+   ## Description
+   What to build and why.
+   ## Acceptance Criteria
+   - [ ] Concrete testable items
+   ## Technical Notes
+   Implementation hints.
+
+4. Write tickets/INDEX.md — Table of ALL tickets: | Ticket | Title | Component | Priority | Effort | Status |
+5. Update CLAUDE.md with settled architecture decisions, tech stack, and build commands.
+6. Commit everything with: 'docs: project plan and tickets'
+
+Phase 0 = MVP/foundation. Phase 1 = usable product. Phase 2 = production ready. Phase 3 = scale features.
+Effort: S (1-2 days), M (3-5 days), L (1-2 weeks), XL (2-4 weeks).
+Keep tickets SMALL. One ticket = one focused unit of work. Every ticket includes writing tests."
+
+    if ! run_claude print "$plan_prompt" 2>&1 | tee -a "$log_file"; then
+        die "Planning failed. Check scripts/build.log"
+    fi
+
+    # Verify tickets were created
+    if [[ ! -f "tickets/INDEX.md" ]]; then
+        die "Planning didn't create tickets/INDEX.md. Check scripts/build.log"
+    fi
+
+    local ticket_count
+    ticket_count=$(ls tickets/P*.md 2>/dev/null | wc -l)
+    success "Planning complete: $ticket_count tickets generated"
+    echo ""
+
+    # ── Step 2: Build ─────────────────────────────────────────
+    info "YOLO Step 2/2: Building all $ticket_count tickets..."
+    echo ""
+
+    # Read tickets from INDEX.md in order
+    local tickets=()
+    while IFS= read -r line; do
+        local ticket_id
+        ticket_id=$(echo "$line" | grep -oE 'P[0-9]+-[0-9]+' | head -1 || true)
+        if [[ -n "$ticket_id" ]]; then
+            local ticket_file
+            ticket_file=$(ls tickets/${ticket_id}-*.md 2>/dev/null | head -1 || true)
+            if [[ -n "$ticket_file" ]]; then
+                tickets+=("$(basename "$ticket_file" .md)")
+            fi
+        fi
+    done < "tickets/INDEX.md"
+
+    if [[ ${#tickets[@]} -eq 0 ]]; then
+        die "No tickets found in INDEX.md after planning"
+    fi
+
+    # Initialize state
+    local state_last_completed="" state_last_failed="" state_retry_count=0 state_completed_list=""
+    if [[ -f "$state_file" ]]; then
+        source "$state_file"
+    fi
+
+    local session_completed=0 session_failed=0
+
+    for ticket in "${tickets[@]}"; do
+        # Skip completed
+        if [[ " $state_completed_list " == *" $ticket "* ]]; then
+            continue
+        fi
+
+        local ticket_success=false
+        for attempt in $(seq 1 "$max_retries"); do
+            echo -e "${BOLD}━━━ [$((session_completed + 1))/${#tickets[@]}] $ticket (attempt $attempt/$max_retries) ━━━${NC}"
+
+            local prompt
+            prompt="Implement ticket ${ticket}.
+
+Read the ticket at tickets/${ticket}.md for full requirements and acceptance criteria.
+Read CLAUDE.md for project context and architecture decisions.
+
+Rules:
+- Write all code, tests, and documentation specified in the ticket.
+- Run '$build_cmd' after writing code. Fix any build errors.
+- Run '$test_cmd' after building. Fix any test failures.
+- Deep self-review before committing.
+- Commit with conventional commit format: type(scope): subject
+- Do NOT ask questions — make reasonable decisions and proceed.
+- If a dependency is not yet implemented, create a minimal stub with a TODO comment.
+- Keep changes focused on THIS ticket only.
+- Final check: '$build_cmd && $test_cmd' must pass before you're done."
+
+            [[ "$attempt" -gt 1 ]] && prompt="$prompt
+
+RETRY attempt $attempt. Previous attempt failed. Check git log/diff for partial work. Fix and complete."
+
+            if run_claude print "$prompt" 2>&1 | tee -a "$log_file"; then
+                # Verify build
+                local build_ok=true
+                if [[ -f Makefile ]] && grep -q "^build:" Makefile 2>/dev/null; then
+                    $build_cmd >> "$log_file" 2>&1 || build_ok=false
+                fi
+
+                if $build_ok; then
+                    success "$ticket"
+                    state_last_completed="$ticket"
+                    state_last_failed=""
+                    state_retry_count=0
+                    state_completed_list="$state_completed_list $ticket"
+                    cat > "$state_file" <<EOF
+state_last_completed="$state_last_completed"
+state_last_failed="$state_last_failed"
+state_retry_count=$state_retry_count
+state_completed_list="$state_completed_list"
+EOF
+                    session_completed=$((session_completed + 1))
+                    ticket_success=true
+                    break
+                fi
+            fi
+
+            state_last_failed="$ticket"
+            state_retry_count=$((state_retry_count + 1))
+            cat > "$state_file" <<EOF
+state_last_completed="$state_last_completed"
+state_last_failed="$state_last_failed"
+state_retry_count=$state_retry_count
+state_completed_list="$state_completed_list"
+EOF
+            [[ "$attempt" -lt "$max_retries" ]] && sleep 5
+        done
+
+        if ! $ticket_success; then
+            session_failed=$((session_failed + 1))
+            warn "Stopped at $ticket. Resume with: claudeproject build"
+            break
+        fi
+        echo ""
+    done
+
+    # Final summary
+    local total_done
+    total_done=$(echo "$state_completed_list" | wc -w | tr -d ' ')
+    echo ""
+    echo -e "${BOLD}╔══════════════════════════════════════════════════════════╗${NC}"
+    if [[ $session_failed -eq 0 ]]; then
+        echo -e "${BOLD}${GREEN}║  YOLO COMPLETE: $total_done / ${#tickets[@]} tickets built${NC}"
+    else
+        echo -e "${BOLD}${YELLOW}║  YOLO PAUSED: $total_done / ${#tickets[@]} tickets built${NC}"
+        echo -e "║  Resume: claudeproject build"
+    fi
+    echo -e "${BOLD}╚══════════════════════════════════════════════════════════╝${NC}"
+}
+
+# ─── LOG ─────────────────────────────────────────────────────
+
+cmd_log() {
+    local log_file="scripts/build.log"
+    if [[ -f "$log_file" ]]; then
+        tail -f "$log_file"
+    else
+        die "No build log yet. Run 'claudeproject build' or 'claudeproject yolo' first."
+    fi
+}
+
+# ─── MAIN ────────────────────────────────────────────────────
+
+# Parse global flags before command
+while [[ "${1:-}" == --* ]]; do
+    case "$1" in
+        --skip-permissions) SKIP_PERMISSIONS=true; shift ;;
+        --safe) SKIP_PERMISSIONS=false; shift ;;
+        --help|-h) usage ;;
+        *) break ;;
+    esac
+done
+
+command="${1:-}"
+shift || true
+
+case "$command" in
+    init)     cmd_init "$@" ;;
+    plan)     cmd_plan "$@" ;;
+    yolo)     cmd_yolo "$@" ;;
+    build)    cmd_build "$@" ;;
+    status)   cmd_status "$@" ;;
+    add)      cmd_add "$@" ;;
+    fix)      cmd_fix "$@" ;;
+    refactor) cmd_refactor "$@" ;;
+    log)      cmd_log "$@" ;;
+    version)  echo "claudeproject v$VERSION" ;;
+    help|--help|-h|"") usage ;;
+    *)        die "Unknown command: $command. Run 'claudeproject help'." ;;
+esac
